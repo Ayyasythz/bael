@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { parseLockfile, isVersion } = require('./lockfile');
 
 const SEVERITY = ['info', 'low', 'medium', 'high', 'critical'];
 const rank = (s) => SEVERITY.indexOf(s);
@@ -84,6 +85,8 @@ class Report {
     this.findings = [];
     this.byKey = new Map();
     this.filesScanned = 0;
+    this.packages = [];
+    this.directDeps = [];
   }
 
   add({ rule, severity, file, line, message, detail, safeModeCovers = true }) {
@@ -202,6 +205,15 @@ function depFinding(name, spec) {
   return null;
 }
 
+function registryPackageName(name, spec) {
+  if (typeof spec !== 'string') return null;
+  const alias = spec.match(/^npm:((?:@[^/@]+\/)?[^@]+)/);
+  if (alias) return alias[1];
+  if (/^(workspace|catalog|file|link|portal|git\+|git|github|gitlab|bitbucket|gist|https?):/.test(spec)) return null;
+  if (/^\.{0,2}\//.test(spec) || /^[\w.-]+\/[\w.-]+(#.*)?$/.test(spec)) return null;
+  return name;
+}
+
 function flattenStrings(obj, prefix = '') {
   const out = [];
   if (!obj || typeof obj !== 'object') return out;
@@ -242,6 +254,11 @@ function analyzePackageJson(rel, text, report) {
     for (const [name, spec] of Object.entries(pkg[field] || {})) {
       const f = depFinding(name, spec);
       if (f) report.add({ rule: `${f[1]}:${name}`, severity: f[0], file: rel, message: f[2] });
+      const registryName = registryPackageName(name, spec);
+      if (registryName) {
+        const exact = String(spec).replace(/^npm:.+@/, '').replace(/^[=v]/, '');
+        report.directDeps.push({ name: registryName, version: isVersion(exact) ? exact : null, file: rel });
+      }
       if (name.length >= 4 && !POPULAR.includes(name)) {
         const near = POPULAR.find((p) => p.length >= 4 && editDistance(name, p) === 1);
         if (near) report.add({ rule: `typosquat:${name}`, severity: 'medium', file: rel, message: `Package "${name}" looks like "${near}" (possible typosquat)` });
@@ -443,6 +460,7 @@ function scan(root) {
 
     if (LOCKFILES.has(name)) {
       analyzeLockfile(rel, text, report);
+      for (const p of parseLockfile(name, text)) report.packages.push({ ...p, file: rel });
       continue;
     }
     analyzeSpecialFile(rel, text, report);

@@ -4,20 +4,24 @@
 const path = require('node:path');
 const { scan, rank } = require('../src/scan');
 const { formatReport } = require('../src/report');
+const { checkOnline } = require('../src/online');
+const { postClone } = require('../src/postclone');
 const shim = require('../src/shim');
 const state = require('../src/state');
 
 const HELP = `bael: pre-install guard for npm, yarn, pnpm and bun
 
 Usage:
-  bael scan [dir] [--json] [--all]   scan a project (exit 2 = high/critical, 1 = medium)
-  bael setup                         install npm/yarn/pnpm/bun shims into ~/.bael/bin
+  bael scan [dir] [--json] [--all] [--offline]
+                                     scan a project (exit 2 = high/critical, 1 = medium)
+  bael setup                         install the package manager shims and the git post-clone hook
   bael status                        show which package managers are intercepted
   bael trust [dir]                   mark a project as trusted (never scanned again)
   bael untrust [dir]                 remove trust
   bael uninstall                     remove the shims
 
-Skip once:  BAEL_SKIP=1 npm install`;
+Skip once:  BAEL_SKIP=1 npm install
+No network: BAEL_OFFLINE=1 (skips the OSV and npm registry checks)`;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -25,7 +29,11 @@ async function main() {
 
   switch (cmd) {
     case 'scan': {
-      const report = scan(dirArg());
+      if (rest.includes('--post-clone')) {
+        await postClone(dirArg(), { offline: rest.includes('--offline') });
+        break;
+      }
+      const report = await checkOnline(scan(dirArg()), { offline: rest.includes('--offline') || undefined });
       if (rest.includes('--json')) {
         console.log(JSON.stringify({ root: report.root, fingerprint: report.fingerprint, findings: report.findings }, null, 2));
       } else {

@@ -7,6 +7,7 @@ const readline = require('node:readline');
 const { spawn, spawnSync } = require('node:child_process');
 const { scan, rank } = require('./scan');
 const { formatReport } = require('./report');
+const { checkOnline } = require('./online');
 const { findReal } = require('./shim');
 const state = require('./state');
 
@@ -121,7 +122,7 @@ async function guard(pm, args) {
   const kind = root && classify(pm, args, root);
   if (!kind || state.isTrusted(root)) return run(real, args);
 
-  const report = scan(root);
+  const report = await checkOnline(scan(root));
   if (state.isApproved(root, report.fingerprint)) return run(real, args);
 
   const blocking = report.findings.filter((f) => rank(f.severity) >= rank('high'));

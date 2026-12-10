@@ -2,10 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { HOME } = require('./state');
 
 const BIN_DIR = path.join(HOME, 'bin');
 const ENV_FILE = path.join(HOME, 'env.sh');
+const GIT_TEMPLATE = path.join(HOME, 'git-template');
+const NULL_SHA = '0000000000000000000000000000000000000000';
 const CLI = path.resolve(__dirname, '..', 'bin', 'bael.js');
 const PMS = ['npm', 'yarn', 'pnpm', 'bun'];
 
@@ -55,6 +58,42 @@ elif [ -n "$BASH_VERSION" ]; then
 fi
 `;
 
+const git = (...args) => spawnSync('git', args, { encoding: 'utf8' });
+const gitGlobal = (key) => (git('config', '--global', '--get', key).stdout || '').trim();
+
+function postCheckoutHook(node) {
+  return `#!/bin/sh
+# Installed by bael. Scans a freshly cloned repo before you open it.
+[ "$1" = "${NULL_SHA}" ] || exit 0
+[ -n "$BAEL_SKIP$BAEL_ACTIVE" ] && exit 0
+NODE_BIN="${node}"
+[ -x "$NODE_BIN" ] || NODE_BIN=$(command -v node) || exit 0
+[ -f "${CLI}" ] || exit 0
+"$NODE_BIN" "${CLI}" scan --post-clone "$(git rev-parse --show-toplevel)" </dev/null || true
+exit 0
+`;
+}
+
+function setupGitHook(node) {
+  const hooks = path.join(GIT_TEMPLATE, 'hooks');
+  fs.mkdirSync(hooks, { recursive: true });
+  fs.writeFileSync(path.join(hooks, 'post-checkout'), postCheckoutHook(node), { mode: 0o755 });
+
+  const current = gitGlobal('init.templateDir');
+  if (!current) {
+    git('config', '--global', 'init.templateDir', GIT_TEMPLATE);
+    console.log(`Git post-clone scan enabled (init.templateDir = ${GIT_TEMPLATE})`);
+  } else if (path.resolve(current.replace(/^~/, process.env.HOME || '')) === GIT_TEMPLATE) {
+    console.log('Git post-clone scan already enabled');
+  } else {
+    console.log(`Git init.templateDir is already set to ${current}; bael left it alone.`);
+    console.log(`To enable the post-clone scan, copy ${path.join(hooks, 'post-checkout')} into ${path.join(current, 'hooks')}/`);
+  }
+  if (gitGlobal('core.hooksPath')) {
+    console.log('Warning: core.hooksPath is set globally, so git ignores hooks from the template. The post-clone scan will not run.');
+  }
+}
+
 function setup() {
   fs.mkdirSync(BIN_DIR, { recursive: true });
   const node = process.execPath;
@@ -68,6 +107,7 @@ exec "$NODE_BIN" "${CLI}" guard ${pm} "$@"
   }
   fs.writeFileSync(path.join(BIN_DIR, 'bael'), `#!/bin/sh\nNODE_BIN="${node}"\n[ -x "$NODE_BIN" ] || NODE_BIN=$(command -v node)\nexec "$NODE_BIN" "${CLI}" "$@"\n`, { mode: 0o755 });
   fs.writeFileSync(ENV_FILE, ENV_SH);
+  setupGitHook(node);
 
   console.log(`Shims written to ${BIN_DIR} for: ${PMS.join(', ')}`);
   console.log('\nAdd this line at the VERY END of ~/.zshrc (after nvm/homebrew):\n');
@@ -78,7 +118,9 @@ exec "$NODE_BIN" "${CLI}" guard ${pm} "$@"
 function uninstall() {
   fs.rmSync(BIN_DIR, { recursive: true, force: true });
   fs.rmSync(ENV_FILE, { force: true });
-  console.log(`Shims removed. Also remove the line that sources ${ENV_FILE} from ~/.zshrc.`);
+  if (path.resolve(gitGlobal('init.templateDir') || '/') === GIT_TEMPLATE) git('config', '--global', '--unset', 'init.templateDir');
+  fs.rmSync(GIT_TEMPLATE, { recursive: true, force: true });
+  console.log(`Shims and the git hook removed. Also remove the line that sources ${ENV_FILE} from ~/.zshrc.`);
 }
 
 function status() {
@@ -98,6 +140,8 @@ function status() {
     const state = !real ? 'not installed' : guarded ? 'PROTECTED' : 'NOT protected';
     console.log(`  ${pm.padEnd(5)} ${state.padEnd(18)} ${real || ''}`);
   }
+  const hookOn = path.resolve(gitGlobal('init.templateDir') || '/') === GIT_TEMPLATE && !gitGlobal('core.hooksPath');
+  console.log(`  ${'git'.padEnd(5)} ${(hookOn ? 'PROTECTED' : 'NOT protected').padEnd(18)} post-clone scan`);
 }
 
 module.exports = { setup, uninstall, status, findReal, BIN_DIR, PMS };

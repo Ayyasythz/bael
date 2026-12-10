@@ -34,6 +34,8 @@ Choice:
 
 - [How it works](#how-it-works)
 - [What it detects](#what-it-detects)
+- [Post-clone scan](#post-clone-scan)
+- [Dependency checks](#dependency-checks)
 - [Install](#install)
 - [Usage](#usage)
 - [Limitations](#limitations)
@@ -43,7 +45,9 @@ Choice:
 
 A `preinstall` script in the project's own `package.json` can't protect you: the attacker wrote that file, and the install hooks are exactly where payloads hide. The check has to live on *your* machine and run before the package manager starts.
 
-bael puts small **shims** for `npm`, `yarn`, `pnpm` and `bun` in `~/.bael/bin`, at the front of your `PATH`. When you type a package manager command, the shim runs first:
+bael guards two moments: right after you `git clone` a repo (see [Post-clone scan](#post-clone-scan)), and every time you run a package manager in it.
+
+For the second, bael puts small **shims** for `npm`, `yarn`, `pnpm` and `bun` in `~/.bael/bin`, at the front of your `PATH`. When you type a package manager command, the shim runs first:
 
 ```text
 npm install ──▶ ~/.bael/bin/npm ──▶ bael scan ──▶ clean?  ──▶ /opt/homebrew/bin/npm install
@@ -81,8 +85,49 @@ bael only **reads** files. It never `require`s, imports or executes anything fro
 | Source code | Fetch-then-`eval` / `new Function`, base64 strings hiding URLs or code (bael prints the decoded value), code pushed off-screen by hundreds of spaces, `_0x…` obfuscation, invisible and bidi Unicode (Trojan Source), URLs to raw public IPs, payload hosts (npoint, jsonkeeper, pastebin, Discord and Telegram webhooks), references to wallet, browser profile, keychain and SSH key paths |
 | Disguised files | `.woff2`, `.png`, `.ico` and similar files that actually contain JavaScript |
 | Dependencies | Packages from git, URLs or local folders, names one typo away from popular packages, non-registry hosts in lockfiles |
+| Known malware (online) | Locked or declared packages listed as malicious in [OSV](https://osv.dev), packages npm replaced with a `-security` placeholder, dependencies missing from the registry, direct dependencies with almost no downloads. See [Dependency checks](#dependency-checks). |
 
 Build output (`.next`, `dist`, `build`, `coverage`, `*.min.js`, …) is only checked against the strong rules, so bundled code doesn't drown the report in noise.
+
+## Post-clone scan
+
+VS Code runs a `folderOpen` task the moment you open a folder, before you have typed any `npm` command. So bael also scans every repo you clone, before you open it.
+
+`bael setup` sets git's `init.templateDir` to `~/.bael/git-template`, which holds a `post-checkout` hook. Git copies that hook into every repo you clone and runs it once the checkout finishes:
+
+```text
+$ git clone https://github.com/someone/crypto-dashboard-assessment
+bael: scanned ~/code/crypto-dashboard-assessment (2 files read)
+   CRITICAL  .vscode/tasks.json:1
+             VS Code task runs automatically when the folder is opened (the main fake take-home test vector)
+   CRITICAL  package.json
+             npm replaced "crossenv" with a security placeholder (0.0.2-security): the original package was malicious
+Summary: 2 critical
+bael: DO NOT open "crypto-dashboard-assessment" in an editor or run anything in it until you've reviewed the findings above.
+```
+
+A clean repo gets a single line (`bael: my-repo looks clean (42 files scanned)`). Repos without a `package.json`, `.vscode` or similar files are skipped silently. The hook only fires on a fresh clone, not on later checkouts, and it never makes `git clone` fail.
+
+Notes:
+
+- If you already set `init.templateDir`, `setup` leaves it alone and tells you where to copy the hook.
+- If `core.hooksPath` is set globally, git ignores template hooks and the post-clone scan won't run; `setup` and `bael status` warn about this.
+- Repos cloned before you installed bael don't have the hook. Run `bael scan` on them.
+
+## Dependency checks
+
+The local scan can't tell you whether `left-pad@1.3.0` is malware. So bael also checks dependencies online:
+
+| Source | What bael checks | Severity |
+|---|---|---|
+| [OSV](https://osv.dev) | Every package pinned in the lockfile (`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock` v1 and Berry, `pnpm-lock.yaml`, `bun.lock`), plus direct dependencies that aren't locked. Only malware advisories count: `MAL-…` entries and advisories whose title says the package is malicious. Ordinary CVEs are ignored, since `npm audit` already covers them. | critical |
+| npm registry | Direct dependencies whose latest version is a `-security` placeholder, which npm publishes after removing a malicious package. | critical |
+| npm registry | Direct dependencies that don't exist on the registry: removed malware, or a dependency-confusion setup. | high |
+| npm downloads API | Direct dependencies with fewer than 100 downloads in the last week. | medium |
+
+Results are cached in `~/.bael/online-cache.json` for 24 hours, so only the first scan of a project waits on the network. It usually takes a few seconds; later scans take well under a second. If the network is down, bael says so in a low-severity finding and carries on with the local scan.
+
+**Privacy:** these checks send package names and versions (never your code) to `api.osv.dev`, `registry.npmjs.org` and `api.npmjs.org`. To turn them off, set `BAEL_OFFLINE=1` or pass `--offline`.
 
 ## Install
 
@@ -93,7 +138,7 @@ git clone https://github.com/Ayyasythz/bael.git ~/bael
 node ~/bael/bin/bael.js setup
 ```
 
-`setup` writes the shims and prints one line. Add it at the **very end** of `~/.zshrc` or `~/.bashrc`, after nvm and Homebrew:
+`setup` writes the shims, enables the [post-clone scan](#post-clone-scan) and prints one line. Add it at the **very end** of `~/.zshrc` or `~/.bashrc`, after nvm and Homebrew:
 
 ```sh
 [ -f "$HOME/.bael/env.sh" ] && . "$HOME/.bael/env.sh"
@@ -107,9 +152,10 @@ $ bael status
   yarn  PROTECTED          /opt/homebrew/bin/yarn
   pnpm  PROTECTED          /opt/homebrew/bin/pnpm
   bun   not installed
+  git   PROTECTED          post-clone scan
 ```
 
-To remove it, run `bael uninstall` and delete the line from your shell config.
+To remove it, run `bael uninstall` (it also removes the git hook template and unsets `init.templateDir`) and delete the line from your shell config.
 
 ## Usage
 
@@ -119,19 +165,22 @@ Once the shims are installed, use your package manager as usual; bael runs on it
 bael scan [dir]          # scan a project and print the report
 bael scan [dir] --json   # machine-readable output
 bael scan [dir] --all    # include info-level findings
+bael scan [dir] --offline  # skip the online dependency checks
 bael trust [dir]         # never scan this project again (e.g. your own repos)
 bael untrust [dir]       # undo trust
 BAEL_SKIP=1 npm install  # bypass bael for a single command
+BAEL_OFFLINE=1           # never make network requests
 ```
 
 `bael scan` exits with `2` for high or critical findings, `1` for medium findings and `0` otherwise, so you can use it in scripts.
 
-**Recommended routine for a repo from a stranger:** clone it, run `bael scan` **before** opening it in your editor, and only then open it.
+**Recommended routine for a repo from a stranger:** clone it, read the post-clone report, and only then open it in your editor. Clone with something other than git (a zip download, for example)? Run `bael scan` first.
 
 ## Limitations
 
 - **It's a heuristic scanner, not a sandbox.** An attacker who knows the rules can get past them. "No findings" means nothing suspicious was visible, not that the code is safe. For repos from people you don't know, still use a VM or a container.
-- **It only guards commands that go through the shims.** VS Code runs a `folderOpen` task the moment you open the folder, before you type any `npm` command. Run `bael scan` first and keep VS Code's Workspace Trust (Restricted Mode) on.
+- **It only sees what passes through git or the shims.** A repo downloaded as a zip, or code started with `node server.js` directly, never triggers a scan. Run `bael scan` yourself in those cases, and keep VS Code's Workspace Trust (Restricted Mode) on.
+- **The online checks know only about malware that has already been reported.** A package published yesterday won't be in OSV yet; the low-download check is the only hint you get.
 - **Dependencies' own install scripts are not scanned.** The safe install option (`a`) turns them off.
 - **No Windows support yet.** The shims are POSIX `sh` scripts.
 
@@ -156,8 +205,11 @@ npm test
 | `src/shim.js` | Shim install, `PATH` lookup for the real binaries |
 | `src/state.js` | Trusted projects and approvals (`~/.bael/state.json`) |
 | `src/report.js` | Terminal output |
+| `src/lockfile.js` | Lockfile parsers (npm, yarn v1/Berry, pnpm, bun) |
+| `src/online.js` | OSV and npm registry checks, with cache |
+| `src/postclone.js` | Report printed by the git `post-checkout` hook |
 
-Set `BAEL_HOME` to keep shims and state somewhere other than `~/.bael`, for example while testing.
+Set `BAEL_HOME` to keep shims and state somewhere other than `~/.bael`, and `GIT_CONFIG_GLOBAL` to a scratch file, so testing `setup` doesn't touch your real config. The online tests use a fake `fetch` and never hit the network.
 
 ## License
 
