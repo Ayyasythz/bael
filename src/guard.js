@@ -235,6 +235,7 @@ async function guard(tool, args) {
     if (!root || trusted) report.title = `bael: checked ${plan.specs.join(', ')} before ${tool} runs it`;
   }
   await checkOnline(report);
+  state.applyIgnores(report);
 
   const canSandbox = sandbox.available();
   const sandboxRoot = root || process.cwd();

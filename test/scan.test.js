@@ -5,6 +5,8 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+
+process.env.BAEL_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'bael-home-'));
 const { scan } = require('../src/scan');
 const { classify, dlxSpecs, parseSpec } = require('../src/guard');
 const { profile, scrubEnv } = require('../src/sandbox');

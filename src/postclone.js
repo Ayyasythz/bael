@@ -5,13 +5,14 @@ const path = require('node:path');
 const { scan, rank } = require('./scan');
 const { checkOnline } = require('./online');
 const { formatReport } = require('./report');
+const state = require('./state');
 
 const RELEVANT = ['package.json', '.vscode', '.devcontainer', '.devcontainer.json', '.npmrc', '.yarnrc.yml', 'bunfig.toml'];
 
 async function postClone(dir, { offline } = {}) {
   if (!RELEVANT.some((f) => fs.existsSync(path.join(dir, f)))) return;
   const color = process.stderr.isTTY;
-  const report = await checkOnline(scan(dir), { offline: offline || undefined });
+  const report = state.applyIgnores(await checkOnline(scan(dir), { offline: offline || undefined }));
   const name = path.basename(dir);
 
   if (report.max < rank('medium')) {

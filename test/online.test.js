@@ -5,6 +5,8 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+
+process.env.BAEL_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'bael-home-'));
 const { parseLockfile } = require('../src/lockfile');
 const { checkOnline } = require('../src/online');
 const { scan } = require('../src/scan');

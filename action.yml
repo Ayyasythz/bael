@@ -1,0 +1,43 @@
+name: bael scan
+description: Scan a JavaScript project for planted malware and malicious dependencies before anything runs it.
+author: Ayyasythz
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  path:
+    description: Project directory to scan.
+    default: .
+  fail-on:
+    description: Fail the step when a finding is at or above this severity (critical, high, medium, low, never).
+    default: high
+  sarif:
+    description: Where to write the SARIF report, for github/codeql-action/upload-sarif. Empty to skip.
+    default: bael.sarif
+  offline:
+    description: Skip the OSV and npm registry checks.
+    default: 'false'
+
+outputs:
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ inputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    - shell: bash
+      env:
+        BAEL_PATH: ${{ inputs.path }}
+        BAEL_FAIL_ON: ${{ inputs.fail-on }}
+        BAEL_SARIF: ${{ inputs.sarif }}
+        BAEL_OFFLINE: ${{ inputs.offline == 'true' && '1' || '' }}
+        BAEL_HOME: ${{ runner.temp }}/bael
+      run: |
+        args=(scan "$BAEL_PATH" --fail-on "$BAEL_FAIL_ON")
+        [ -n "$BAEL_SARIF" ] && args+=(--sarif "$BAEL_SARIF")
+        node "$GITHUB_ACTION_PATH/bin/bael.js" "${args[@]}"

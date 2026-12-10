@@ -40,6 +40,8 @@ Choice:
 - [Install](#install)
 - [Usage](#usage)
 - [Limitations](#limitations)
+- [Tuning: trust and ignore](#tuning-trust-and-ignore)
+- [CI and GitHub Actions](#ci-and-github-actions)
 - [Development](#development)
 
 ## How it works
@@ -94,11 +96,16 @@ bael only **reads** files. It never `require`s, imports or executes anything fro
 | Package manager config that executes code | `.npmrc` `node-options` / `script-shell` / `git`, `.yarnrc.yml` `yarnPath` / `plugins`, `.pnpmfile.cjs`, `bunfig.toml` `preload`, `packageManager` pointing to a URL |
 | Editor and environment auto-run | `.vscode/tasks.json` with `runOn: folderOpen`, `task.allowAutomaticTasks`, devcontainer `initializeCommand`, `.envrc` |
 | Source code | Fetch-then-`eval` / `new Function`, base64 strings hiding URLs or code (bael prints the decoded value), code pushed off-screen by hundreds of spaces, `_0x…` obfuscation, invisible and bidi Unicode (Trojan Source), URLs to raw public IPs, payload hosts (npoint, jsonkeeper, pastebin, Discord and Telegram webhooks), references to wallet, browser profile, keychain and SSH key paths |
+| Evasion tricks | Sensitive strings rebuilt at runtime, which plain pattern matching misses: `'chi' + 'ld_pro' + 'cess'`, `"\x65\x76\x61\x6c"`, `['ev','al'].join('')`, `'lave'.split('').reverse().join('')`, `String.fromCharCode(…)`, hex via `Buffer.from(…, 'hex')`. bael decodes them and prints what they spell. Also `.constructor.constructor`, indirect `eval`, `module.constructor` / `process.binding`, `import()` of `data:` / `http:` URLs, decrypt-then-execute, and long high-entropy blobs. |
 | Disguised files | `.woff2`, `.png`, `.ico` and similar files that actually contain JavaScript |
 | Dependencies | Packages from git, URLs or local folders, names one typo away from popular packages, non-registry hosts in lockfiles |
 | Known malware (online) | Locked or declared packages listed as malicious in [OSV](https://osv.dev), packages npm replaced with a `-security` placeholder, dependencies missing from the registry, direct dependencies with almost no downloads. See [Dependency checks](#dependency-checks). |
 
 Build output (`.next`, `dist`, `build`, `coverage`, `*.min.js`, …) is only checked against the strong rules, so bundled code doesn't drown the report in noise.
+
+Each finding shows its rule id in brackets (`[pipe-to-shell]`), which is what you pass to [`bael ignore`](#tuning-trust-and-ignore).
+
+Scans are cached per file in `~/.bael/scan-cache`, keyed by size, timestamps and inode, and thrown away whenever the rules change. A rescan only reads files that changed: a 280-file project drops from about 400 ms to under 10 ms. Set `BAEL_NO_CACHE=1` to turn it off.
 
 ## Post-clone scan
 
@@ -219,13 +226,15 @@ bael scan [dir] --all      # include info-level findings
 bael scan [dir] --offline  # skip the online dependency checks
 bael sandbox <cmd> [args]  # run any command in the sandbox (macOS)
 bael trust [dir]           # never scan this project again (e.g. your own repos)
+bael trust [dir] --remote  # trust every clone of this repo's git origin
 bael untrust [dir]         # undo trust
+bael ignore <rule> [dir]   # hide a rule in one project (see below)
 BAEL_SKIP=1 npm install    # bypass bael for a single command
 BAEL_OFFLINE=1             # never make network requests
 BAEL_SANDBOX=always        # sandbox every command in untrusted projects
 ```
 
-`bael scan` exits with `2` for high or critical findings, `1` for medium findings and `0` otherwise, so you can use it in scripts.
+`bael scan` exits with `2` for high or critical findings, `1` for medium findings and `0` otherwise, so you can use it in scripts. With `--fail-on <level>` it exits `1` when any finding is at or above that level, and `0` otherwise.
 
 **Recommended routine for a repo from a stranger:** clone it, read the post-clone report, open it in your editor only after that, and run it with `[s]` (or `BAEL_SANDBOX=always`). Got it some other way, like a zip download? Run `bael scan` first.
 
@@ -246,6 +255,61 @@ For extra defense, turn install scripts off globally and only turn them on per p
 npm config set ignore-scripts true
 ```
 
+## Tuning: trust and ignore
+
+Your own projects will trip some rules: a build script that uses `child_process`, a setup script that pipes `curl` into `sh`. Two ways to quiet them:
+
+```sh
+bael trust                         # this folder is yours: skip it entirely
+bael trust --remote                # every clone of github.com/you/app, wherever it lives
+bael ignore child-process          # hide one rule in this project
+bael ignore pipe-to-shell --file run.sh   # ...or only in one file
+bael ignore low-downloads --global # hide a rule everywhere
+bael ignore --list
+bael unignore child-process
+```
+
+A rule id matches itself and everything under it: `install-hook` covers `install-hook:postinstall` and `install-hook:prepare`. The report says how many findings your ignore rules hid.
+
+**Ignores and trust live in `~/.bael/state.json`, never in the repo.** That's deliberate: a `.baelignore` file inside the project would let the attacker who wrote the project switch off the rules that catch them.
+
+`--remote` reads the origin URL from the repo's `.git/config` and treats SSH and HTTPS forms of the same URL as one remote. A repo you got as an archive could carry a forged `.git/config`, so only use `--remote` for repos you control, and prefer plain `bael trust` otherwise.
+
+## CI and GitHub Actions
+
+`bael scan` can write [SARIF](https://sarifweb.azurewebsites.net/) for GitHub code scanning:
+
+```sh
+bael scan . --sarif bael.sarif --fail-on high
+```
+
+The repo is also a GitHub Action. It scans the checkout, writes SARIF and fails the job at the severity you choose:
+
+```yaml
+name: bael
+on: [pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Ayyasythz/bael@main
+        id: bael
+        with:
+          fail-on: high          # critical | high | medium | low | never
+          # path: .
+          # offline: 'true'
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ${{ steps.bael.outputs.sarif }}
+```
+
+This is useful for reviewing pull requests from people you don't know: a PR that adds a `postinstall` hook or a dependency on a removed package fails before anyone runs it.
+
 ## Development
 
 No dependencies. Run the tests with:
@@ -259,12 +323,15 @@ npm test
 | `src/scan.js` | Rules and the file walker |
 | `src/guard.js` | Command classification, prompt, safe install |
 | `src/shim.js` | Shim install, `PATH` lookup for the real binaries |
-| `src/state.js` | Trusted projects and approvals (`~/.bael/state.json`) |
+| `src/state.js` | Trust, approvals and ignore rules (`~/.bael/state.json`) |
 | `src/report.js` | Terminal output |
 | `src/lockfile.js` | Lockfile parsers (npm, yarn v1/Berry, pnpm, bun) |
 | `src/online.js` | OSV and npm registry checks, with cache |
 | `src/postclone.js` | Report printed by the git `post-checkout` hook |
 | `src/sandbox.js` | `sandbox-exec` profile and environment scrubbing |
+| `src/deobfuscate.js` | String extraction and decoding for the evasion rules |
+| `src/sarif.js` | SARIF output |
+| `action.yml` | The GitHub Action |
 
 Set `BAEL_HOME` to keep shims and state somewhere other than `~/.bael`, and `GIT_CONFIG_GLOBAL` to a scratch file, so testing `setup` doesn't touch your real config. The online tests use a fake `fetch` and never hit the network.
 

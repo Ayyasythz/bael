@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { parseLockfile, isVersion } = require('./lockfile');
+const { analyzeObfuscation } = require('./deobfuscate');
 
 const SEVERITY = ['info', 'low', 'medium', 'high', 'critical'];
 const rank = (s) => SEVERITY.indexOf(s);
@@ -89,15 +90,15 @@ class Report {
     this.directDeps = [];
   }
 
-  add({ rule, severity, file, line, message, detail, safeModeCovers = true }) {
+  add({ rule, severity, file, line, message, detail, safeModeCovers = true, count = 1 }) {
     const key = `${rule}|${file}`;
     const existing = this.byKey.get(key);
     if (existing) {
-      existing.count++;
+      existing.count += count;
       if (rank(severity) > rank(existing.severity)) existing.severity = severity;
       return;
     }
-    const f = { rule, severity, file, line, message, detail, count: 1, safeModeCovers };
+    const f = { rule, severity, file, line, message, detail, count, safeModeCovers };
     this.byKey.set(key, f);
     this.findings.push(f);
   }
@@ -162,6 +163,8 @@ function analyzeCode(rel, text, report) {
   } else if (hasNetwork && /\beval\s*\(|\bnew\s+Function\s*\(/.test(text) && !generated) {
     report.add({ rule: 'network-and-exec', severity: 'high', file: rel, message: 'File both makes network requests and executes dynamic code' });
   }
+
+  if (/\.([cm]?[jt]sx?|vue|svelte|html)$/.test(rel)) analyzeObfuscation(rel, text, report, { generated, lineRules: LINE_RULES, lineOf });
 
   for (const hit of decodeSuspiciousBase64(text)) {
     report.add({ rule: 'base64-payload', severity: 'high', file: rel, line: lineOf(text, hit.index), message: 'Base64 string hiding a URL or code', detail: `decoded: ${snippet(hit.decoded)}` });
@@ -379,15 +382,10 @@ function analyzeSpecialFile(rel, text, report) {
   if (base === '.envrc') report.add({ rule: 'envrc', severity: 'medium', file: rel, message: 'direnv runs .envrc when you cd into the folder (if direnv is enabled)', detail: snippet(text.slice(0, 160)) });
 }
 
-function scan(root) {
-  root = path.resolve(root);
-  const report = new Report(root);
-  const hash = crypto.createHash('sha256');
+function walk(root, report) {
   const files = [];
-
   const stack = [root];
-  let limitHit = false;
-  while (stack.length && !limitHit) {
+  while (stack.length) {
     const dir = stack.pop();
     let entries;
     try {
@@ -417,14 +415,83 @@ function scan(root) {
       if (!e.isFile()) continue;
       if (files.length >= MAX_FILES) {
         report.add({ rule: 'too-many-files', severity: 'medium', file: '.', message: `More than ${MAX_FILES} files; the rest were not scanned` });
-        limitHit = true;
-        break;
+        return files;
       }
       files.push([full, rel, e.name]);
     }
   }
+  return files;
+}
 
-  files.sort((a, b) => (a[1] < b[1] ? -1 : 1));
+function analyzeFile(full, rel, name, st) {
+  const report = new Report('');
+  const entry = { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, hash: '', scanned: false };
+  const ext = path.extname(name).toLowerCase();
+  const special = name === '.npmrc' || name === '.yarnrc' || name === '.envrc' || name.startsWith('.env');
+  const isCode = CODE_EXT.has(ext) || special || ext === '';
+  const done = () => Object.assign(entry, { findings: report.findings, packages: report.packages, directDeps: report.directDeps });
+
+  if (DISGUISE_EXT.has(ext)) {
+    const fd = fs.openSync(full, 'r');
+    const buf = Buffer.alloc(Math.min(st.size, 8192));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    entry.hash = crypto.createHash('sha256').update(buf).digest('hex');
+    if (!['.txt', '.md', '.csv', '.log'].includes(ext) && looksLikeCode(buf)) {
+      report.add({ rule: 'disguised-code', severity: 'critical', file: rel, message: `${ext} file actually contains JavaScript/shell code (disguised payload)`, detail: snippet(buf.toString('utf8', 0, 160)) });
+    }
+    return done();
+  }
+  if (!isCode) return done();
+  if (st.size > MAX_FILE) {
+    if (!LOCKFILES.has(name) && ext !== '') report.add({ rule: 'large-file', severity: 'low', file: rel, message: `File larger than ${MAX_FILE / 1024 / 1024}MB was not scanned` });
+    return done();
+  }
+  const text = fs.readFileSync(full, 'utf8');
+  if (ext === '' && !special && !/^#!|\brequire\(|\bfunction\b/.test(text.slice(0, 512))) return done();
+  entry.hash = crypto.createHash('sha256').update(text).digest('hex');
+  entry.scanned = true;
+
+  if (LOCKFILES.has(name)) {
+    analyzeLockfile(rel, text, report);
+    for (const p of parseLockfile(name, text)) report.packages.push({ ...p, file: rel });
+    return done();
+  }
+  analyzeSpecialFile(rel, text, report);
+  if (name === 'package.json') analyzePackageJson(rel, text, report);
+  analyzeCode(rel, text, report);
+  return done();
+}
+
+const RULES_VERSION = crypto.createHash('sha256')
+  .update(['scan.js', 'deobfuscate.js', 'lockfile.js'].map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\0'))
+  .digest('hex')
+  .slice(0, 16);
+
+function cacheFileFor(root) {
+  const { HOME } = require('./state');
+  return path.join(HOME, 'scan-cache', `${crypto.createHash('sha256').update(root).digest('hex').slice(0, 24)}.json`);
+}
+
+function loadScanCache(file) {
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return c.version === RULES_VERSION ? c.files : {};
+  } catch {
+    return {};
+  }
+}
+
+function scan(root, { cache = process.env.BAEL_NO_CACHE !== '1' } = {}) {
+  root = path.resolve(root);
+  const report = new Report(root);
+  const hash = crypto.createHash('sha256');
+  const files = walk(root, report).sort((a, b) => (a[1] < b[1] ? -1 : 1));
+  const cacheFile = cache && cacheFileFor(root);
+  const previous = cache ? loadScanCache(cacheFile) : {};
+  const next = {};
+  let changed = Object.keys(previous).length !== files.length;
+
   for (const [full, rel, name] of files) {
     let st;
     try {
@@ -432,45 +499,32 @@ function scan(root) {
     } catch {
       continue;
     }
-    const ext = path.extname(name).toLowerCase();
-    const special = name === '.npmrc' || name === '.yarnrc' || name === '.envrc' || name.startsWith('.env');
-    const isCode = CODE_EXT.has(ext) || special || ext === '';
-    hash.update(`${rel}\0${st.size}\0`);
-
-    if (DISGUISE_EXT.has(ext)) {
-      const fd = fs.openSync(full, 'r');
-      const buf = Buffer.alloc(Math.min(st.size, 8192));
-      fs.readSync(fd, buf, 0, buf.length, 0);
-      fs.closeSync(fd);
-      hash.update(buf);
-      if (!['.txt', '.md', '.csv', '.log'].includes(ext) && looksLikeCode(buf)) {
-        report.add({ rule: 'disguised-code', severity: 'critical', file: rel, message: `${ext} file actually contains JavaScript/shell code (disguised payload)`, detail: snippet(buf.toString('utf8', 0, 160)) });
+    const old = previous[rel];
+    let entry;
+    if (old && old.size === st.size && old.mtimeMs === st.mtimeMs && old.ctimeMs === st.ctimeMs && old.ino === st.ino) {
+      entry = old;
+    } else {
+      try {
+        entry = analyzeFile(full, rel, name, st);
+      } catch {
+        continue;
       }
-      continue;
+      changed = true;
     }
-    if (!isCode) continue;
-    if (st.size > MAX_FILE) {
-      if (!LOCKFILES.has(name) && ext !== '') report.add({ rule: 'large-file', severity: 'low', file: rel, message: `File larger than ${MAX_FILE / 1024 / 1024}MB was not scanned` });
-      continue;
-    }
-    let text;
-    try {
-      text = fs.readFileSync(full, 'utf8');
-    } catch {
-      continue;
-    }
-    if (ext === '' && !special && !/^#!|\brequire\(|\bfunction\b/.test(text.slice(0, 512))) continue;
-    hash.update(text);
-    report.filesScanned++;
+    next[rel] = entry;
+    hash.update(`${rel}\0${entry.size}\0${entry.hash}\0`);
+    if (entry.scanned) report.filesScanned++;
+    for (const f of entry.findings) report.add(f);
+    report.packages.push(...entry.packages);
+    report.directDeps.push(...entry.directDeps);
+  }
 
-    if (LOCKFILES.has(name)) {
-      analyzeLockfile(rel, text, report);
-      for (const p of parseLockfile(name, text)) report.packages.push({ ...p, file: rel });
-      continue;
-    }
-    analyzeSpecialFile(rel, text, report);
-    if (name === 'package.json') analyzePackageJson(rel, text, report);
-    analyzeCode(rel, text, report);
+  if (cache && changed) {
+    try {
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(`${cacheFile}.${process.pid}`, JSON.stringify({ version: RULES_VERSION, root, files: next }));
+      fs.renameSync(`${cacheFile}.${process.pid}`, cacheFile);
+    } catch {}
   }
 
   report.fingerprint = hash.digest('hex');
@@ -478,4 +532,4 @@ function scan(root) {
   return report;
 }
 
-module.exports = { scan, rank, SEVERITY, scriptDangers, Report, typosquatOf };
+module.exports = { scan, rank, SEVERITY, scriptDangers, Report, typosquatOf, LINE_RULES };

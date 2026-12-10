@@ -1,6 +1,6 @@
 {
   "name": "bael",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pre-install guard for npm/yarn/pnpm/bun that blocks malicious take-home test repos before their code runs.",
   "license": "MIT",
   "bin": {

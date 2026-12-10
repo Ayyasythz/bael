@@ -9,7 +9,7 @@ const BIN_DIR = path.join(HOME, 'bin');
 const ENV_FILE = path.join(HOME, 'env.sh');
 const GIT_TEMPLATE = path.join(HOME, 'git-template');
 const NULL_SHA = '0000000000000000000000000000000000000000';
-const CLI = path.resolve(__dirname, '..', 'bin', 'bael.js');
+const CLI = process.env.BAEL_CLI || path.resolve(__dirname, '..', 'bin', 'bael.js');
 const PMS = ['npm', 'yarn', 'pnpm', 'bun'];
 const TOOLS = [...PMS, 'npx', 'pnpx', 'bunx'];
 

@@ -12,14 +12,16 @@ function formatReport(report, { color = process.stderr.isTTY, minSeverity = 'low
   const out = [];
 
   out.push(report.title || `bael: scanned ${report.root} (${report.filesScanned} file${report.filesScanned === 1 ? '' : 's'} read)`);
+  const ignoredNote = report.ignored ? dim(`  ${report.ignored} finding(s) hidden by your ignore rules (bael ignore --list)`) : null;
   if (!shown.length) {
     out.push(c('\x1b[32m', '  No findings.'));
+    if (ignoredNote) out.push(ignoredNote);
     return out.join('\n');
   }
   for (const f of shown) {
     const where = f.line ? `${f.file}:${f.line}` : f.file;
     const more = f.count > 1 ? dim(` (+${f.count - 1} more in this file)`) : '';
-    out.push(`  ${c(COLOR[f.severity], ` ${LABEL[f.severity].padEnd(8)} `)} ${where}${more}`);
+    out.push(`  ${c(COLOR[f.severity], ` ${LABEL[f.severity].padEnd(8)} `)} ${where}${more} ${dim(`[${f.rule}]`)}`);
     out.push(`             ${f.message}`);
     if (f.detail) out.push(dim(`             > ${f.detail}`));
   }
@@ -30,6 +32,7 @@ function formatReport(report, { color = process.stderr.isTTY, minSeverity = 'low
     .map((s) => `${counts[s]} ${s}`)
     .join(', ');
   out.push(`Summary: ${summary}`);
+  if (ignoredNote) out.push(ignoredNote);
   return out.join('\n');
 }
 
