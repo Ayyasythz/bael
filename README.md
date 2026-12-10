@@ -187,6 +187,15 @@ If the project needs files from elsewhere in your home folder (a sibling package
 
 Requires Node.js 18 or newer. macOS and Linux only.
 
+With Homebrew:
+
+```sh
+brew install Ayyasythz/tap/bael
+bael setup
+```
+
+From source:
+
 ```sh
 git clone https://github.com/Ayyasythz/bael.git ~/bael
 node ~/bael/bin/bael.js setup
@@ -296,7 +305,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Ayyasythz/bael@main
+      - uses: Ayyasythz/bael@v0.2.0
         id: bael
         with:
           fail-on: high          # critical | high | medium | low | never
