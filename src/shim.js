@@ -11,6 +11,45 @@ const GIT_TEMPLATE = path.join(HOME, 'git-template');
 const NULL_SHA = '0000000000000000000000000000000000000000';
 const CLI = path.resolve(__dirname, '..', 'bin', 'bael.js');
 const PMS = ['npm', 'yarn', 'pnpm', 'bun'];
+const TOOLS = [...PMS, 'npx', 'pnpx', 'bunx'];
+
+const REAL_NODE_SH = `SHIM_DIR="${BIN_DIR}"
+real_node() {
+  _ifs=$IFS; IFS=:
+  for _d in $PATH; do
+    [ -n "$_d" ] && [ "$_d" != "$SHIM_DIR" ] || continue
+    if [ -x "$_d/node" ] && ! [ "$_d/node" -ef "$SHIM_DIR/node" ]; then IFS=$_ifs; echo "$_d/node"; return 0; fi
+  done
+  IFS=$_ifs; return 1
+}`;
+
+// Runs on every node invocation, so the common cases (nested calls, REPL, -e, tools inside node_modules) are decided in sh without starting an extra node process.
+function nodeShim() {
+  return `#!/bin/sh
+${REAL_NODE_SH}
+REAL=$(real_node) || { echo "bael: real node not found on PATH" >&2; exit 127; }
+[ -n "$BAEL_ACTIVE$BAEL_SKIP" ] && exec "$REAL" "$@"
+skip=0
+script=
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --run) exec "$REAL" "${CLI}" guard node "$@" ;;
+    -e|--eval|-p|--print|-i|--interactive|-c|--check|-v|--version|-h|--help) exec "$REAL" "$@" ;;
+    -r|--require|--import|--loader|--experimental-loader|-C|--conditions|--env-file|--inspect-port|--title|--input-type|--stack-size) skip=1 ;;
+    -*) ;;
+    *) script=$a; break ;;
+  esac
+done
+case "$script" in
+  ""|*/node_modules/*) exec "$REAL" "$@" ;;
+esac
+[ -e "$script" ] || exec "$REAL" "$@"
+exec "$REAL" "${CLI}" guard node "$@"
+`;
+}
+
+const write = (name, content) => fs.writeFileSync(path.join(BIN_DIR, name), content, { mode: 0o755 });
 
 function realpathSafe(p) {
   try {
@@ -66,8 +105,9 @@ function postCheckoutHook(node) {
 # Installed by bael. Scans a freshly cloned repo before you open it.
 [ "$1" = "${NULL_SHA}" ] || exit 0
 [ -n "$BAEL_SKIP$BAEL_ACTIVE" ] && exit 0
+${REAL_NODE_SH}
 NODE_BIN="${node}"
-[ -x "$NODE_BIN" ] || NODE_BIN=$(command -v node) || exit 0
+[ -x "$NODE_BIN" ] || NODE_BIN=$(real_node) || exit 0
 [ -f "${CLI}" ] || exit 0
 "$NODE_BIN" "${CLI}" scan --post-clone "$(git rev-parse --show-toplevel)" </dev/null || true
 exit 0
@@ -94,22 +134,20 @@ function setupGitHook(node) {
   }
 }
 
-function setup() {
+function setup({ node: withNode = true } = {}) {
   fs.mkdirSync(BIN_DIR, { recursive: true });
   const node = process.execPath;
-  for (const pm of PMS) {
-    const script = `#!/bin/sh
-NODE_BIN="${node}"
-[ -x "$NODE_BIN" ] || NODE_BIN=$(command -v node)
-exec "$NODE_BIN" "${CLI}" guard ${pm} "$@"
-`;
-    fs.writeFileSync(path.join(BIN_DIR, pm), script, { mode: 0o755 });
+  const nodeBin = `NODE_BIN="${node}"\n[ -x "$NODE_BIN" ] || NODE_BIN=$(real_node) || { echo "bael: node not found on PATH" >&2; exit 127; }`;
+  for (const tool of TOOLS) {
+    write(tool, `#!/bin/sh\n${REAL_NODE_SH}\n${nodeBin}\nexec "$NODE_BIN" "${CLI}" guard ${tool} "$@"\n`);
   }
-  fs.writeFileSync(path.join(BIN_DIR, 'bael'), `#!/bin/sh\nNODE_BIN="${node}"\n[ -x "$NODE_BIN" ] || NODE_BIN=$(command -v node)\nexec "$NODE_BIN" "${CLI}" "$@"\n`, { mode: 0o755 });
+  write('bael', `#!/bin/sh\n${REAL_NODE_SH}\n${nodeBin}\nexec "$NODE_BIN" "${CLI}" "$@"\n`);
+  if (withNode) write('node', nodeShim());
+  else fs.rmSync(path.join(BIN_DIR, 'node'), { force: true });
   fs.writeFileSync(ENV_FILE, ENV_SH);
   setupGitHook(node);
 
-  console.log(`Shims written to ${BIN_DIR} for: ${PMS.join(', ')}`);
+  console.log(`Shims written to ${BIN_DIR} for: ${[...TOOLS, ...(withNode ? ['node'] : [])].join(', ')}`);
   console.log('\nAdd this line at the VERY END of ~/.zshrc (after nvm/homebrew):\n');
   console.log(`  [ -f "${ENV_FILE}" ] && . "${ENV_FILE}"\n`);
   console.log('Then open a new terminal and check with: bael status');
@@ -125,7 +163,7 @@ function uninstall() {
 
 function status() {
   const shimDir = realpathSafe(BIN_DIR);
-  for (const pm of PMS) {
+  for (const pm of [...TOOLS, 'node']) {
     let first = null;
     for (const dir of (process.env.PATH || '').split(path.delimiter)) {
       const p = path.join(dir, pm);
@@ -137,11 +175,11 @@ function status() {
     }
     const guarded = first && shimDir && realpathSafe(path.dirname(first)) === shimDir;
     const real = findReal(pm);
-    const state = !real ? 'not installed' : guarded ? 'PROTECTED' : 'NOT protected';
+    const state = !real ? 'not installed' : guarded ? 'PROTECTED' : pm === 'node' && !fs.existsSync(path.join(BIN_DIR, 'node')) ? 'off (--no-node)' : 'NOT protected';
     console.log(`  ${pm.padEnd(5)} ${state.padEnd(18)} ${real || ''}`);
   }
   const hookOn = path.resolve(gitGlobal('init.templateDir') || '/') === GIT_TEMPLATE && !gitGlobal('core.hooksPath');
   console.log(`  ${'git'.padEnd(5)} ${(hookOn ? 'PROTECTED' : 'NOT protected').padEnd(18)} post-clone scan`);
 }
 
-module.exports = { setup, uninstall, status, findReal, BIN_DIR, PMS };
+module.exports = { setup, uninstall, status, findReal, BIN_DIR, PMS, TOOLS };

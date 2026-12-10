@@ -214,6 +214,11 @@ function registryPackageName(name, spec) {
   return name;
 }
 
+function typosquatOf(name) {
+  if (name.length < 4 || POPULAR.includes(name)) return null;
+  return POPULAR.find((p) => p.length >= 4 && editDistance(name, p) === 1) || null;
+}
+
 function flattenStrings(obj, prefix = '') {
   const out = [];
   if (!obj || typeof obj !== 'object') return out;
@@ -259,9 +264,9 @@ function analyzePackageJson(rel, text, report) {
         const exact = String(spec).replace(/^npm:.+@/, '').replace(/^[=v]/, '');
         report.directDeps.push({ name: registryName, version: isVersion(exact) ? exact : null, file: rel });
       }
-      if (name.length >= 4 && !POPULAR.includes(name)) {
-        const near = POPULAR.find((p) => p.length >= 4 && editDistance(name, p) === 1);
-        if (near) report.add({ rule: `typosquat:${name}`, severity: 'medium', file: rel, message: `Package "${name}" looks like "${near}" (possible typosquat)` });
+      const near = typosquatOf(name);
+      if (near) {
+        report.add({ rule: `typosquat:${name}`, severity: 'medium', file: rel, message: `Package "${name}" looks like "${near}" (possible typosquat)` });
       }
     }
   }
@@ -473,4 +478,4 @@ function scan(root) {
   return report;
 }
 
-module.exports = { scan, rank, SEVERITY, scriptDangers };
+module.exports = { scan, rank, SEVERITY, scriptDangers, Report, typosquatOf };

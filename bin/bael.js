@@ -14,14 +14,17 @@ const HELP = `bael: pre-install guard for npm, yarn, pnpm and bun
 Usage:
   bael scan [dir] [--json] [--all] [--offline]
                                      scan a project (exit 2 = high/critical, 1 = medium)
-  bael setup                         install the package manager shims and the git post-clone hook
+  bael setup [--no-node]             install the shims (npm, yarn, pnpm, bun, npx, pnpx, bunx, node)
+                                     and the git post-clone hook
+  bael sandbox <cmd> [args...]       run any command in the macOS sandbox
   bael status                        show which package managers are intercepted
   bael trust [dir]                   mark a project as trusted (never scanned again)
   bael untrust [dir]                 remove trust
   bael uninstall                     remove the shims
 
 Skip once:  BAEL_SKIP=1 npm install
-No network: BAEL_OFFLINE=1 (skips the OSV and npm registry checks)`;
+No network: BAEL_OFFLINE=1 (skips the OSV and npm registry checks)
+Always sandbox untrusted projects: BAEL_SANDBOX=always`;
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -46,7 +49,10 @@ async function main() {
       await require('../src/guard').guard(rest[0], rest.slice(1));
       break;
     case 'setup':
-      shim.setup();
+      shim.setup({ node: !rest.includes('--no-node') });
+      break;
+    case 'sandbox':
+      await require('../src/guard').sandboxCommand(rest);
       break;
     case 'uninstall':
       shim.uninstall();

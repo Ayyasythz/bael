@@ -11,7 +11,7 @@ function formatReport(report, { color = process.stderr.isTTY, minSeverity = 'low
   const shown = report.findings.filter((f) => rank(f.severity) >= rank(minSeverity));
   const out = [];
 
-  out.push(`bael: scanned ${report.root} (${report.filesScanned} file${report.filesScanned === 1 ? '' : 's'} read)`);
+  out.push(report.title || `bael: scanned ${report.root} (${report.filesScanned} file${report.filesScanned === 1 ? '' : 's'} read)`);
   if (!shown.length) {
     out.push(c('\x1b[32m', '  No findings.'));
     return out.join('\n');

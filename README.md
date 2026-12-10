@@ -36,6 +36,7 @@ Choice:
 - [What it detects](#what-it-detects)
 - [Post-clone scan](#post-clone-scan)
 - [Dependency checks](#dependency-checks)
+- [Sandbox](#sandbox)
 - [Install](#install)
 - [Usage](#usage)
 - [Limitations](#limitations)
@@ -45,16 +46,25 @@ Choice:
 
 A `preinstall` script in the project's own `package.json` can't protect you: the attacker wrote that file, and the install hooks are exactly where payloads hide. The check has to live on *your* machine and run before the package manager starts.
 
-bael guards two moments: right after you `git clone` a repo (see [Post-clone scan](#post-clone-scan)), and every time you run a package manager in it.
+bael guards three moments: right after you `git clone` a repo (see [Post-clone scan](#post-clone-scan)), every time you run a package manager or `node` in it, and, if you choose, while the code runs (see [Sandbox](#sandbox)).
 
-For the second, bael puts small **shims** for `npm`, `yarn`, `pnpm` and `bun` in `~/.bael/bin`, at the front of your `PATH`. When you type a package manager command, the shim runs first:
+For the second, bael puts small **shims** for `npm`, `yarn`, `pnpm`, `bun`, `npx`, `pnpx`, `bunx` and `node` in `~/.bael/bin`, at the front of your `PATH`. When you type one of those commands, the shim runs first:
 
 ```text
 npm install ──▶ ~/.bael/bin/npm ──▶ bael scan ──▶ clean?  ──▶ /opt/homebrew/bin/npm install
                                                  └─ findings? ──▶ show report, ask
 ```
 
-The scan runs on commands that install dependencies (`install`, `i`, `ci`, `add`, `update`, `rebuild`, bare `yarn`, …) and on commands that run project code (`run`, `start`, `test`, `exec`, or a script name). Every other command (`npm view`, `npm -g …`, `--version`) goes straight through.
+What gets checked:
+
+| Command | Check |
+|---|---|
+| Installs: `npm install` / `i` / `ci` / `add` / `update` / `rebuild`, bare `yarn`, `pnpm i`, `bun add`, … | Full project scan, plus [dependency checks](#dependency-checks) |
+| Project code: `npm run` / `start` / `test`, `yarn dev`, `pnpm <script>`, `bun run`, `node --run` | Full project scan |
+| `node server.js` (any script outside `node_modules`) | Scan of the project the script belongs to |
+| Download-and-run: `npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`, `bun x` | The package you're about to run: OSV malware, npm security placeholder, missing from the registry, low downloads, typosquat, git/URL sources. Plus a project scan when run inside a project. |
+
+Every other command (`npm view`, `npm -g …`, `node -e`, the REPL, `--version`) goes straight through. The `node` shim decides most of this in plain `sh`, so tools that call `node` hundreds of times don't pay for an extra Node startup.
 
 | Result | What happens |
 |---|---|
@@ -67,11 +77,12 @@ The choices:
 | Key | Action |
 |---|---|
 | `b` | Abort. This is the default. |
+| `s` | Run in the [sandbox](#sandbox) (macOS). |
 | `a` | Safe install: adds `--ignore-scripts`, plus `--ignore-pnpmfile`, `YARN_ENABLE_SCRIPTS=false`, and clears `node-options`. Only offered for install commands, and only when every finding is something that turning scripts off actually neutralizes. |
 | `l` | Continue once. The approval holds until any file in the project changes. |
 | `p` | Always trust this project. |
 
-`l` and `p` ask you to type `yes` when there are critical findings.
+`l` and `p` ask you to type `yes` when there are critical findings. For `npx`-style commands, `l` is never remembered: the package is checked every time (from the cache, so it's quick).
 
 bael only **reads** files. It never `require`s, imports or executes anything from the project it scans.
 
@@ -129,6 +140,42 @@ Results are cached in `~/.bael/online-cache.json` for 24 hours, so only the firs
 
 **Privacy:** these checks send package names and versions (never your code) to `api.osv.dev`, `registry.npmjs.org` and `api.npmjs.org`. To turn them off, set `BAEL_OFFLINE=1` or pass `--offline`.
 
+## Sandbox
+
+A scan can miss things. The sandbox limits what the code can reach even if it gets past the scan. On macOS, bael runs the command under `sandbox-exec` with a profile that:
+
+- **hides your home folder**, except the project itself and the tool folders installs need (`~/.nvm`, `~/.npm`, `~/.cache`, `~/Library/Caches`, pnpm/yarn/bun stores, …). SSH keys, `~/.aws`, `~/.npmrc` tokens, browser profiles, the Keychain, crypto wallets and your other repos are all unreadable.
+- **blocks writes** outside the project and those caches, so the code can't add a LaunchAgent, edit `~/.zshrc` or mark itself trusted in `~/.bael`.
+- **strips secrets from the environment**: variables whose name contains `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `AUTH`, `SESSION`, … or starts with `AWS_`, `GITHUB_`, `NPM_`, `OPENAI_`, `ANTHROPIC_`, …, plus `SSH_AUTH_SOCK`. bael prints the names it removed.
+
+Network access stays on, so `npm install` and dev servers keep working (a Vite dev server runs fine inside it).
+
+Three ways to use it:
+
+```sh
+# 1. pick [s] at the prompt when bael finds something
+# 2. sandbox every command in a project you haven't trusted, findings or not:
+export BAEL_SANDBOX=always
+# 3. sandbox any command by hand, e.g. for a repo you downloaded as a zip:
+bael sandbox npm start
+bael sandbox node server.js
+```
+
+What it looks like when a payload tries to read your secrets:
+
+```text
+bael: sandboxed. Home folder hidden except tool caches; writes limited to ~/code/assessment.
+bael: secrets removed from the environment: GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, SSH_AUTH_SOCK
+  blocked read ~/.ssh (EPERM)
+  blocked read other repo (EPERM)
+  blocked read Chrome profile (EPERM)
+  blocked read Keychains (EPERM)
+  blocked write ~/.zshrc (EPERM)
+  blocked write LaunchAgent (EPERM)
+```
+
+If the project needs files from elsewhere in your home folder (a sibling package in a monorepo, a shared `.env`), it will fail inside the sandbox. Run it with `l` only after you've reviewed the code.
+
 ## Install
 
 Requires Node.js 18 or newer. macOS and Linux only.
@@ -138,7 +185,7 @@ git clone https://github.com/Ayyasythz/bael.git ~/bael
 node ~/bael/bin/bael.js setup
 ```
 
-`setup` writes the shims, enables the [post-clone scan](#post-clone-scan) and prints one line. Add it at the **very end** of `~/.zshrc` or `~/.bashrc`, after nvm and Homebrew:
+`setup` writes the shims, enables the [post-clone scan](#post-clone-scan) and prints one line. To leave `node` alone and only shim the package managers, use `bael setup --no-node`. Add it at the **very end** of `~/.zshrc` or `~/.bashrc`, after nvm and Homebrew:
 
 ```sh
 [ -f "$HOME/.bael/env.sh" ] && . "$HOME/.bael/env.sh"
@@ -152,6 +199,10 @@ $ bael status
   yarn  PROTECTED          /opt/homebrew/bin/yarn
   pnpm  PROTECTED          /opt/homebrew/bin/pnpm
   bun   not installed
+  npx   PROTECTED          /opt/homebrew/bin/npx
+  pnpx  PROTECTED          /opt/homebrew/bin/pnpx
+  bunx  not installed
+  node  PROTECTED          /opt/homebrew/bin/node
   git   PROTECTED          post-clone scan
 ```
 
@@ -162,24 +213,29 @@ To remove it, run `bael uninstall` (it also removes the git hook template and un
 Once the shims are installed, use your package manager as usual; bael runs on its own. You can also call it directly:
 
 ```sh
-bael scan [dir]          # scan a project and print the report
-bael scan [dir] --json   # machine-readable output
-bael scan [dir] --all    # include info-level findings
+bael scan [dir]            # scan a project and print the report
+bael scan [dir] --json     # machine-readable output
+bael scan [dir] --all      # include info-level findings
 bael scan [dir] --offline  # skip the online dependency checks
-bael trust [dir]         # never scan this project again (e.g. your own repos)
-bael untrust [dir]       # undo trust
-BAEL_SKIP=1 npm install  # bypass bael for a single command
-BAEL_OFFLINE=1           # never make network requests
+bael sandbox <cmd> [args]  # run any command in the sandbox (macOS)
+bael trust [dir]           # never scan this project again (e.g. your own repos)
+bael untrust [dir]         # undo trust
+BAEL_SKIP=1 npm install    # bypass bael for a single command
+BAEL_OFFLINE=1             # never make network requests
+BAEL_SANDBOX=always        # sandbox every command in untrusted projects
 ```
 
 `bael scan` exits with `2` for high or critical findings, `1` for medium findings and `0` otherwise, so you can use it in scripts.
 
-**Recommended routine for a repo from a stranger:** clone it, read the post-clone report, and only then open it in your editor. Clone with something other than git (a zip download, for example)? Run `bael scan` first.
+**Recommended routine for a repo from a stranger:** clone it, read the post-clone report, open it in your editor only after that, and run it with `[s]` (or `BAEL_SANDBOX=always`). Got it some other way, like a zip download? Run `bael scan` first.
 
 ## Limitations
 
-- **It's a heuristic scanner, not a sandbox.** An attacker who knows the rules can get past them. "No findings" means nothing suspicious was visible, not that the code is safe. For repos from people you don't know, still use a VM or a container.
-- **It only sees what passes through git or the shims.** A repo downloaded as a zip, or code started with `node server.js` directly, never triggers a scan. Run `bael scan` yourself in those cases, and keep VS Code's Workspace Trust (Restricted Mode) on.
+- **The scan is heuristic.** An attacker who knows the rules can get past them. "No findings" means nothing suspicious was visible, not that the code is safe.
+- **The sandbox doesn't block the network.** Code inside it can still phone home and send what it *can* read: the project itself and anything in the environment bael didn't recognize as a secret. It's not a VM; for code you have real reason to distrust, use a VM or container.
+- **The sandbox is macOS only.** `sandbox-exec` is deprecated by Apple but still ships and works on current macOS.
+- **It only sees what passes through git or the shims.** A repo downloaded as a zip, editors that run their own bundled Node, and absolute paths like `/opt/homebrew/bin/node server.js` skip bael. Run `bael scan` yourself in those cases, and keep VS Code's Workspace Trust (Restricted Mode) on.
+- **`corepack` isn't guarded.** A `packageManager` field pointing to a URL is flagged by the scan, but `corepack` itself runs unchecked.
 - **The online checks know only about malware that has already been reported.** A package published yesterday won't be in OSV yet; the low-download check is the only hint you get.
 - **Dependencies' own install scripts are not scanned.** The safe install option (`a`) turns them off.
 - **No Windows support yet.** The shims are POSIX `sh` scripts.
@@ -208,6 +264,7 @@ npm test
 | `src/lockfile.js` | Lockfile parsers (npm, yarn v1/Berry, pnpm, bun) |
 | `src/online.js` | OSV and npm registry checks, with cache |
 | `src/postclone.js` | Report printed by the git `post-checkout` hook |
+| `src/sandbox.js` | `sandbox-exec` profile and environment scrubbing |
 
 Set `BAEL_HOME` to keep shims and state somewhere other than `~/.bael`, and `GIT_CONFIG_GLOBAL` to a scratch file, so testing `setup` doesn't touch your real config. The online tests use a fake `fetch` and never hit the network.
 
