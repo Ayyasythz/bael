@@ -2,8 +2,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { HOME } = require('./state');
+const ecosystems = require('./ecosystems');
 
 const BIN_DIR = path.join(HOME, 'bin');
 const ENV_FILE = path.join(HOME, 'env.sh');
@@ -11,7 +13,9 @@ const GIT_TEMPLATE = path.join(HOME, 'git-template');
 const NULL_SHA = '0000000000000000000000000000000000000000';
 const CLI = process.env.BAEL_CLI || path.resolve(__dirname, '..', 'bin', 'bael.js');
 const PMS = ['npm', 'yarn', 'pnpm', 'bun'];
-const TOOLS = [...PMS, 'npx', 'pnpx', 'bunx'];
+const JS_TOOLS = [...PMS, 'npx', 'pnpx', 'bunx'];
+const TOOLS = [...JS_TOOLS, ...ecosystems.TOOLS.keys()];
+const alwaysShim = (tool) => JS_TOOLS.includes(tool) || ecosystems.forTool(tool)?.alwaysShim?.includes(tool);
 
 const REAL_NODE_SH = `SHIM_DIR="${BIN_DIR}"
 real_node() {
@@ -46,6 +50,38 @@ case "$script" in
 esac
 [ -e "$script" ] || exec "$REAL" "$@"
 exec "$REAL" "${CLI}" guard node "$@"
+`;
+}
+
+// Interpreters start constantly (shebang scripts, editors, prompts), so like node they are decided in sh unless a project script is run.
+function interpreterShim(tool, { eval: evals, value, module, run = [], skip }, nodeBin) {
+  const direct = [...(module ? [`${module}*`] : []), ...run];
+  const guard = `exec "$NODE_BIN" "${CLI}" guard ${tool} "$@"`;
+  return `#!/bin/sh
+${REAL_NODE_SH.replace('real_node()', 'real_tool()').replaceAll('/node"', `/${tool}"`)}
+${REAL_NODE_SH}
+REAL=$(real_tool) || { echo "bael: real ${tool} not found on PATH" >&2; exit 127; }
+[ -n "$BAEL_ACTIVE$BAEL_SKIP" ] && exec "$REAL" "$@"
+skip=0
+script=
+guard=
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    ${[...evals, '-V', '--version', '-h', '--help'].join('|')}) exec "$REAL" "$@" ;;
+${direct.length ? `    ${direct.join('|')}) guard=1; break ;;\n` : ''}    ${value.join('|')}) skip=1 ;;
+    -*) ;;
+    *) script=$a; break ;;
+  esac
+done
+if [ -z "$guard" ]; then
+  case "$script" in
+    ${['""', ...ecosystems.TOOL_PREFIXES.map((p) => `${p}/*`), '"$HOME"/.*', ...(skip ? [`*/${skip}/*`] : [])].join('|')}) exec "$REAL" "$@" ;;
+  esac
+  [ -e "$script" ] || exec "$REAL" "$@"
+fi
+${nodeBin}
+${guard}
 `;
 }
 
@@ -97,6 +133,51 @@ elif [ -n "$BASH_VERSION" ]; then
 fi
 `;
 
+const RC_LINE = `[ -f "${ENV_FILE}" ] && . "${ENV_FILE}"`;
+const RC_LINES = new Set([RC_LINE, '[ -f "$HOME/.bael/env.sh" ] && . "$HOME/.bael/env.sh"']);
+
+function rcFile() {
+  const shell = path.basename(process.env.SHELL || '');
+  if (shell === 'zsh') return path.join(process.env.ZDOTDIR || os.homedir(), '.zshrc');
+  // Terminal.app opens login shells, and bash reads only .bash_profile for those.
+  if (shell === 'bash') return path.join(os.homedir(), process.platform === 'darwin' ? '.bash_profile' : '.bashrc');
+  return null;
+}
+
+const readRc = (file) => {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+};
+
+function addToRc(file) {
+  const text = readRc(file);
+  if (text.split('\n').some((l) => RC_LINES.has(l.trim()))) return false;
+  fs.appendFileSync(file, `${text && !text.endsWith('\n') ? '\n' : ''}\n${RC_LINE}\n`);
+  return true;
+}
+
+function removeFromRc(file) {
+  const text = readRc(file);
+  const kept = text.split('\n').filter((l) => !RC_LINES.has(l.trim())).join('\n');
+  if (kept === text) return false;
+  fs.writeFileSync(file, kept);
+  return true;
+}
+
+function isActive() {
+  const shimDir = realpathSafe(BIN_DIR);
+  const first = (process.env.PATH || '').split(path.delimiter).find((d) => d && fs.existsSync(path.join(d, 'npm')));
+  return Boolean(shimDir && first && realpathSafe(first) === shimDir);
+}
+
+const reloadHint = () => {
+  const rc = rcFile();
+  return rc ? `source ${rc.replace(os.homedir(), '~')}` : `. "${ENV_FILE}"`;
+};
+
 const git = (...args) => spawnSync('git', args, { encoding: 'utf8' });
 const gitGlobal = (key) => (git('config', '--global', '--get', key).stdout || '').trim();
 
@@ -134,12 +215,20 @@ function setupGitHook(node) {
   }
 }
 
-function setup({ node: withNode = true } = {}) {
+function setup({ node: withNode = true, rc: withRc = true, shell: withShell = true } = {}) {
   fs.mkdirSync(BIN_DIR, { recursive: true });
   const node = process.execPath;
   const nodeBin = `NODE_BIN="${node}"\n[ -x "$NODE_BIN" ] || NODE_BIN=$(real_node) || { echo "bael: node not found on PATH" >&2; exit 127; }`;
+  const written = [];
   for (const tool of TOOLS) {
-    write(tool, `#!/bin/sh\n${REAL_NODE_SH}\n${nodeBin}\nexec "$NODE_BIN" "${CLI}" guard ${tool} "$@"\n`);
+    if (!alwaysShim(tool) && !findReal(tool)) {
+      fs.rmSync(path.join(BIN_DIR, tool), { force: true });
+      continue;
+    }
+    written.push(tool);
+    const script = ecosystems.TOOLS.get(tool)?.script;
+    if (script) write(tool, interpreterShim(tool, script, nodeBin));
+    else write(tool, `#!/bin/sh\n${REAL_NODE_SH}\n${nodeBin}\nexec "$NODE_BIN" "${CLI}" guard ${tool} "$@"\n`);
   }
   write('bael', `#!/bin/sh\n${REAL_NODE_SH}\n${nodeBin}\nexec "$NODE_BIN" "${CLI}" "$@"\n`);
   if (withNode) write('node', nodeShim());
@@ -147,10 +236,29 @@ function setup({ node: withNode = true } = {}) {
   fs.writeFileSync(ENV_FILE, ENV_SH);
   setupGitHook(node);
 
-  console.log(`Shims written to ${BIN_DIR} for: ${[...TOOLS, ...(withNode ? ['node'] : [])].join(', ')}`);
-  console.log('\nAdd this line at the VERY END of ~/.zshrc (after nvm/homebrew):\n');
-  console.log(`  [ -f "${ENV_FILE}" ] && . "${ENV_FILE}"\n`);
-  console.log('Then open a new terminal and check with: bael status');
+  console.log(`Shims written to ${BIN_DIR} for: ${[...written, ...(withNode ? ['node'] : [])].join(', ')}`);
+  console.log('Run bael setup again after installing a new package manager.');
+  const rc = withRc && !process.env.BAEL_HOME ? rcFile() : null;
+  if (!rc) {
+    console.log('\nAdd this line at the VERY END of your shell config (after nvm/homebrew):\n');
+    console.log(`  ${RC_LINE}\n`);
+    console.log('Then open a new terminal and check with: bael status');
+    return;
+  }
+  console.log(addToRc(rc) ? `Added bael to the end of ${rc}` : `${rc} already loads bael`);
+  if (isActive()) {
+    console.log('This terminal is protected.');
+    return;
+  }
+  console.log(`Other terminals that are already open are NOT protected. In each one run: ${reloadHint()}`);
+  if (!withShell || !process.stdin.isTTY || !process.stdout.isTTY) {
+    console.log(`This terminal is NOT protected yet either. Run: ${reloadHint()}`);
+    return;
+  }
+  console.log('Starting a new shell here with bael active ("exit" returns to the old, unprotected one).');
+  const env = { ...process.env };
+  delete env.BAEL_ACTIVE;
+  spawnSync(process.env.SHELL, ['-l', '-i'], { stdio: 'inherit', env });
 }
 
 function uninstall() {
@@ -158,7 +266,10 @@ function uninstall() {
   fs.rmSync(ENV_FILE, { force: true });
   if (path.resolve(gitGlobal('init.templateDir') || '/') === GIT_TEMPLATE) git('config', '--global', '--unset', 'init.templateDir');
   fs.rmSync(GIT_TEMPLATE, { recursive: true, force: true });
-  console.log(`Shims and the git hook removed. Also remove the line that sources ${ENV_FILE} from ~/.zshrc.`);
+  const rc = process.env.BAEL_HOME ? null : rcFile();
+  console.log('Shims and the git hook removed.');
+  if (rc && removeFromRc(rc)) console.log(`Removed the bael line from ${rc}.`);
+  else console.log(`If your shell config still loads ${ENV_FILE}, remove that line.`);
 }
 
 function status() {
@@ -175,11 +286,12 @@ function status() {
     }
     const guarded = first && shimDir && realpathSafe(path.dirname(first)) === shimDir;
     const real = findReal(pm);
+    if (!real && !JS_TOOLS.includes(pm) && pm !== 'node') continue;
     const state = !real ? 'not installed' : guarded ? 'PROTECTED' : pm === 'node' && !fs.existsSync(path.join(BIN_DIR, 'node')) ? 'off (--no-node)' : 'NOT protected';
-    console.log(`  ${pm.padEnd(5)} ${state.padEnd(18)} ${real || ''}`);
+    console.log(`  ${pm.padEnd(8)} ${state.padEnd(18)} ${real || ''}`);
   }
   const hookOn = path.resolve(gitGlobal('init.templateDir') || '/') === GIT_TEMPLATE && !gitGlobal('core.hooksPath');
-  console.log(`  ${'git'.padEnd(5)} ${(hookOn ? 'PROTECTED' : 'NOT protected').padEnd(18)} post-clone scan`);
+  console.log(`  ${'git'.padEnd(8)} ${(hookOn ? 'PROTECTED' : 'NOT protected').padEnd(18)} post-clone scan`);
 }
 
-module.exports = { setup, uninstall, status, findReal, BIN_DIR, PMS, TOOLS };
+module.exports = { isActive, reloadHint, addToRc, removeFromRc, interpreterShim, setup, uninstall, status, findReal, BIN_DIR, PMS, TOOLS };

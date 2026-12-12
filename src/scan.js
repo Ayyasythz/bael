@@ -5,14 +5,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { parseLockfile, isVersion } = require('./lockfile');
 const { analyzeObfuscation } = require('./deobfuscate');
+const ecosystems = require('./ecosystems');
 
 const SEVERITY = ['info', 'low', 'medium', 'high', 'critical'];
 const rank = (s) => SEVERITY.indexOf(s);
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
+const VCS_DIRS = new Set(['.git', '.hg', '.svn']);
 const CODE_EXT = new Set([
   '.js', '.cjs', '.mjs', '.jsx', '.ts', '.cts', '.mts', '.tsx', '.vue', '.svelte',
-  '.json', '.jsonc', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.html', '.toml', '.yml', '.yaml',
+  '.json', '.jsonc', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.html', '.toml', '.yml', '.yaml', '.ini', '.cfg',
 ]);
 const DISGUISE_EXT = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.eot', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp',
@@ -29,7 +30,7 @@ const BENIGN_HOOK = /^(npx\s+)?(husky(\s+install)?|is-ci\s*\|\|\s*husky(\s+insta
 
 const LINE_RULES = [
   { id: 'pipe-to-shell', sev: 'critical', re: /\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/, msg: 'Downloads a script and pipes it straight into a shell' },
-  { id: 'powershell', sev: 'critical', re: /powershell(\.exe)?\b[^\n]*(-enc\b|-encodedcommand|\biex\b|invoke-expression|downloadstring|invoke-webrequest)/i, msg: 'PowerShell downloads or executes code' },
+  { id: 'powershell', sev: 'critical', re: /powershell(\.exe)?\b(?!\s*\|\s*Out-String\s*\|\s*Invoke-Expression\s*$)[^\n]*(-enc\b|-encodedcommand|\biex\b|invoke-expression|downloadstring|invoke-webrequest)/i, msg: 'PowerShell downloads or executes code' },
   { id: 'obfuscator', sev: 'high', re: /\b_0x[0-9a-f]{4,}\b/, msg: 'javascript-obfuscator pattern (_0x....): code is deliberately obfuscated' },
   { id: 'raw-ip-url', sev: 'high', re: /\bhttps?:\/\/(?!127\.|0\.0\.0\.0|10\.|192\.168\.|localhost)(\d{1,3}\.){3}\d{1,3}(:\d+)?/, msg: 'URL pointing at a raw public IP (common for C2 servers)' },
   { id: 'payload-host', sev: 'high', re: /\b(api\.npoint\.io|jsonkeeper\.com|pastebin\.com\/raw|paste\.ee|hastebin\.com|rentry\.co|transfer\.sh|ngrok(-free)?\.(io|app)|trycloudflare\.com|discord(app)?\.com\/api\/webhooks|api\.telegram\.org\/bot|ipfs\.io\/ipfs|bit\.ly\/)/i, msg: 'Host commonly used to stage payloads or receive stolen data' },
@@ -38,6 +39,9 @@ const LINE_RULES = [
   { id: 'child-process', sev: 'medium', re: /require\(\s*['"`](node:)?child_process['"`]\s*\)|from\s+['"`](node:)?child_process['"`]/, msg: 'Uses child_process (runs system commands)' },
   { id: 'base64-decode', sev: 'low', re: /\batob\s*\(|Buffer\.from\([^)]*['"`]base64['"`]/, msg: 'Decode base64' },
 ];
+
+const JS_RULES = new Set(['dynamic-exec', 'child-process', 'base64-decode']);
+const SHARED_RULES = LINE_RULES.filter((r) => !JS_RULES.has(r.id));
 
 const NETWORK_RE = /\b(axios|node-fetch|got|superagent|XMLHttpRequest)\b|\bfetch\s*\(|\bhttps?\.(get|request)\s*\(|\brequest\s*\(/;
 const EXEC_REMOTE_RE = /\b(eval|Function)\s*\(\s*[\w.]*\b(data|res|response|body|text|payload|code|script|result)\b/;
@@ -88,6 +92,8 @@ class Report {
     this.filesScanned = 0;
     this.packages = [];
     this.directDeps = [];
+    this.localPackages = [];
+    this.installedDirs = [];
   }
 
   add({ rule, severity, file, line, message, detail, safeModeCovers = true, count = 1 }) {
@@ -135,10 +141,12 @@ function analyzeCode(rel, text, report) {
   const lines = text.split(/\r?\n/);
   const generated = /\.min\.[cm]?js$/.test(rel) || GENERATED_RE.test(rel);
   const isJson = /\.jsonc?$/.test(rel);
+  const lang = ecosystems.codeOwner(rel)?.code;
+  const rules = lang ? [...SHARED_RULES, ...lang.rules] : LINE_RULES;
 
   lines.forEach((line, i) => {
     const ln = i + 1;
-    for (const r of LINE_RULES) {
+    for (const r of rules) {
       if (generated && rank(r.sev) < rank('high')) continue;
       if (r.re.test(line)) report.add({ rule: r.id, severity: r.sev, file: rel, line: ln, message: r.msg, detail: snippet(line) });
     }
@@ -156,11 +164,14 @@ function analyzeCode(rel, text, report) {
     }
   });
 
-  const hasNetwork = NETWORK_RE.test(text);
-  if (hasNetwork && EXEC_REMOTE_RE.test(text)) {
-    const idx = text.search(EXEC_REMOTE_RE);
-    report.add({ rule: 'remote-exec', severity: 'critical', file: rel, line: lineOf(text, idx), message: 'Fetches data over the network and executes it (eval / new Function)', detail: snippet(text.slice(idx, idx + 160)) });
-  } else if (hasNetwork && /\beval\s*\(|\bnew\s+Function\s*\(/.test(text) && !generated) {
+  const body = lang ? ecosystems.withoutComments(text, lang.comments) : text;
+  const execRemote = lang ? lang.execRemote : EXEC_REMOTE_RE;
+  const execAny = lang ? lang.exec : /\beval\s*\(|\bnew\s+Function\s*\(/;
+  const hasNetwork = (lang ? lang.network : NETWORK_RE).test(body);
+  if (hasNetwork && execRemote?.test(body)) {
+    const idx = body.search(execRemote);
+    report.add({ rule: 'remote-exec', severity: 'critical', file: rel, line: lineOf(body, idx), message: `Fetches data over the network and executes it${lang ? '' : ' (eval / new Function)'}`, detail: snippet(body.slice(idx, idx + 160)) });
+  } else if (hasNetwork && execAny?.test(body) && !generated) {
     report.add({ rule: 'network-and-exec', severity: 'high', file: rel, message: 'File both makes network requests and executes dynamic code' });
   }
 
@@ -217,9 +228,47 @@ function registryPackageName(name, spec) {
   return name;
 }
 
-function typosquatOf(name) {
-  if (name.length < 4 || POPULAR.includes(name)) return null;
-  return POPULAR.find((p) => p.length >= 4 && editDistance(name, p) === 1) || null;
+function typosquatOf(name, eco = null) {
+  const fold = (n) => (eco ? (eco.normalize ? eco.normalize(n) : n).toLowerCase().replace(/_/g, '-') : n);
+  const list = eco ? eco.popular : POPULAR;
+  const min = eco ? 5 : 4;
+  const n = fold(name);
+  if (n.length < min || list.some((p) => fold(p) === n)) return null;
+  return list.find((p) => p.length >= min && editDistance(n, fold(p)) === 1) || null;
+}
+
+function worstDanger(cmd) {
+  const dangers = scriptDangers(cmd);
+  if (!dangers.length) return null;
+  return {
+    sev: dangers.reduce((m, d) => (rank(d.sev) > rank(m) ? d.sev : m), 'info'),
+    msg: [...new Set(dangers.map((d) => d.msg[0].toLowerCase() + d.msg.slice(1)))].join(', '),
+  };
+}
+
+function analyzeEcosystem(eco, rel, text, report) {
+  const ctx = {
+    rel,
+    text,
+    base: path.basename(rel),
+    code: eco.code ? ecosystems.withoutComments(text, eco.code.comments) : ecosystems.withoutComments(text, '#'),
+    lineAt: (index) => lineOf(text, Math.max(0, index)),
+    script: worstDanger,
+    add: (rule, severity, message, { detail, ...rest } = {}) => report.add({ rule, severity, file: rel, message, detail: detail && snippet(detail), ...rest }),
+    local: (name) => name && report.localPackages.push({ name, ecosystem: eco.id }),
+    pkg: (name, version) => name && version && report.packages.push({ name, version, ecosystem: eco.id, file: rel }),
+    dep(name, version, line) {
+      report.directDeps.push({ name, version: version || null, ecosystem: eco.id, file: rel });
+      const near = typosquatOf(name, eco);
+      if (near) report.add({ rule: `typosquat:${name}`, severity: 'medium', file: rel, line, message: `Package "${name}" looks like "${near}" (possible typosquat)` });
+    },
+  };
+  // A manifest that cannot be parsed must not hide the file from the checks that follow.
+  try {
+    eco.analyze(ctx);
+  } catch (e) {
+    report.add({ rule: 'invalid-manifest', severity: 'medium', file: rel, message: `Could not parse this file, so its dependencies were not checked: ${snippet(e.message)}` });
+  }
 }
 
 function flattenStrings(obj, prefix = '') {
@@ -382,6 +431,16 @@ function analyzeSpecialFile(rel, text, report) {
   if (base === '.envrc') report.add({ rule: 'envrc', severity: 'medium', file: rel, message: 'direnv runs .envrc when you cd into the folder (if direnv is enabled)', detail: snippet(text.slice(0, 160)) });
 }
 
+// Installed dependencies and build output, not project source. postclone reports them when they come with the repo itself.
+function isInstalledDir(full, name) {
+  const has = (...p) => fs.existsSync(path.join(full, ...p));
+  if (name === 'node_modules' || name === 'site-packages') return true;
+  if (has('pyvenv.cfg')) return true;
+  if (name === 'target') return has('CACHEDIR.TAG') && has('..', 'Cargo.toml');
+  if (name === 'vendor') return has('composer', 'installed.json') || (has('bundle', 'ruby') && !has('modules.txt'));
+  return false;
+}
+
 function walk(root, report) {
   const files = [];
   const stack = [root];
@@ -409,7 +468,9 @@ function walk(root, report) {
         continue;
       }
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name)) stack.push(full);
+        if (VCS_DIRS.has(e.name)) continue;
+        if (isInstalledDir(full, e.name)) report.installedDirs.push(rel);
+        else stack.push(full);
         continue;
       }
       if (!e.isFile()) continue;
@@ -428,10 +489,12 @@ function analyzeFile(full, rel, name, st) {
   const entry = { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, hash: '', scanned: false };
   const ext = path.extname(name).toLowerCase();
   const special = name === '.npmrc' || name === '.yarnrc' || name === '.envrc' || name.startsWith('.env');
-  const isCode = CODE_EXT.has(ext) || special || ext === '';
-  const done = () => Object.assign(entry, { findings: report.findings, packages: report.packages, directDeps: report.directDeps });
+  const manifest = ecosystems.manifestOwner(name, rel);
+  const eco = manifest || ecosystems.codeOwner(rel);
+  const isCode = CODE_EXT.has(ext) || special || ext === '' || Boolean(eco);
+  const done = () => Object.assign(entry, { findings: report.findings, packages: report.packages, directDeps: report.directDeps, localPackages: report.localPackages });
 
-  if (DISGUISE_EXT.has(ext)) {
+  if (DISGUISE_EXT.has(ext) && !manifest) {
     const fd = fs.openSync(full, 'r');
     const buf = Buffer.alloc(Math.min(st.size, 8192));
     fs.readSync(fd, buf, 0, buf.length, 0);
@@ -444,11 +507,11 @@ function analyzeFile(full, rel, name, st) {
   }
   if (!isCode) return done();
   if (st.size > MAX_FILE) {
-    if (!LOCKFILES.has(name) && ext !== '') report.add({ rule: 'large-file', severity: 'low', file: rel, message: `File larger than ${MAX_FILE / 1024 / 1024}MB was not scanned` });
+    if (!LOCKFILES.has(name) && (ext !== '' || manifest)) report.add({ rule: 'large-file', severity: 'low', file: rel, message: `File larger than ${MAX_FILE / 1024 / 1024}MB was not scanned` });
     return done();
   }
   const text = fs.readFileSync(full, 'utf8');
-  if (ext === '' && !special && !/^#!|\brequire\(|\bfunction\b/.test(text.slice(0, 512))) return done();
+  if (ext === '' && !special && !manifest && !/^#!|\brequire\(|\bfunction\b/.test(text.slice(0, 512))) return done();
   entry.hash = crypto.createHash('sha256').update(text).digest('hex');
   entry.scanned = true;
 
@@ -457,6 +520,8 @@ function analyzeFile(full, rel, name, st) {
     for (const p of parseLockfile(name, text)) report.packages.push({ ...p, file: rel });
     return done();
   }
+  if (eco) analyzeEcosystem(eco, rel, text, report);
+  if (manifest?.isLock?.(name) || ext === '.suo') return done();
   analyzeSpecialFile(rel, text, report);
   if (name === 'package.json') analyzePackageJson(rel, text, report);
   analyzeCode(rel, text, report);
@@ -464,7 +529,7 @@ function analyzeFile(full, rel, name, st) {
 }
 
 const RULES_VERSION = crypto.createHash('sha256')
-  .update(['scan.js', 'deobfuscate.js', 'lockfile.js'].map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\0'))
+  .update([...['scan.js', 'deobfuscate.js', 'lockfile.js'].map((f) => path.join(__dirname, f)), ...ecosystems.sources()].map((f) => fs.readFileSync(f, 'utf8')).join('\0'))
   .digest('hex')
   .slice(0, 16);
 
@@ -517,6 +582,7 @@ function scan(root, { cache = process.env.BAEL_NO_CACHE !== '1' } = {}) {
     for (const f of entry.findings) report.add(f);
     report.packages.push(...entry.packages);
     report.directDeps.push(...entry.directDeps);
+    report.localPackages.push(...entry.localPackages);
   }
 
   if (cache && changed) {

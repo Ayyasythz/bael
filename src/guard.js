@@ -12,6 +12,7 @@ const { isVersion } = require('./lockfile');
 const { findReal } = require('./shim');
 const sandbox = require('./sandbox');
 const state = require('./state');
+const ecosystems = require('./ecosystems');
 
 const NPM_INSTALL = new Set([
   'install', 'i', 'in', 'ins', 'inst', 'insta', 'instal', 'isnt', 'isnta', 'isntal', 'isntall', 'add',
@@ -78,6 +79,13 @@ function nodeScript(args) {
 }
 
 function classify(tool, args, cwd) {
+  const eco = ecosystems.forTool(tool);
+  if (eco) {
+    if (/^(--help|-h|--version|-V)$/.test(args[0] || '')) return null;
+    const plan = eco.classify(tool, args, cwd);
+    if (!plan || (!plan.root && !plan.specs?.length)) return null;
+    return plan;
+  }
   if (args.some((a) => a === '-g' || a === '--global' || a === '--version' || a === '-v' || a === '--help' || a === '-h') && tool !== 'node') return null;
   const sub = args.find((a) => !a.startsWith('-'));
   const after = () => args.slice(args.indexOf(sub) + 1);
@@ -145,17 +153,17 @@ function parseSpec(spec) {
   return { name, version: isVersion(version) ? version : null };
 }
 
-function addRemotePackages(report, specs, label) {
+function addRemotePackages(report, specs, label, eco) {
   for (const spec of specs) {
-    const p = parseSpec(spec);
-    if (p.local) continue;
+    const p = eco ? eco.parseSpec(spec) : parseSpec(spec);
+    if (!p || p.local) continue;
     if (p.remote) {
-      report.add({ rule: `dlx-remote:${spec}`, severity: 'high', file: label, message: `Downloads and runs code straight from ${spec}, outside the npm registry` });
+      report.add({ rule: `dlx-remote:${spec}`, severity: 'high', file: label, message: `Downloads and runs code straight from ${spec}, outside the ${eco ? eco.osv : 'npm'} registry`, safeModeCovers: false });
       continue;
     }
-    report.directDeps.push({ name: p.name, version: p.version, file: label });
-    const near = typosquatOf(p.name);
-    if (near) report.add({ rule: `typosquat:${p.name}`, severity: 'high', file: label, message: `"${p.name}" looks like "${near}" (possible typosquat), and this command would run it` });
+    report.directDeps.push({ name: p.name, version: p.version, file: label, ...(eco ? { ecosystem: eco.id } : {}) });
+    const near = typosquatOf(p.name, eco);
+    if (near) report.add({ rule: `typosquat:${p.name}`, severity: 'high', file: label, message: `"${p.name}" looks like "${near}" (possible typosquat), and this command would ${eco ? 'install' : 'run'} it`, safeModeCovers: false });
   }
 }
 
@@ -226,13 +234,16 @@ async function guard(tool, args) {
   const plan = classify(tool, args, process.cwd());
   if (!plan) return run(real, args);
   const { kind, root } = plan;
+  const eco = ecosystems.forTool(tool);
+  const specs = plan.specs || [];
+  const specLabel = `${tool} ${specs.join(' ')}`;
   const trusted = Boolean(root && state.isTrusted(root));
-  if (trusted && kind !== 'dlx') return run(real, args);
+  if (trusted && !specs.length) return run(real, args);
 
   const report = root && !trusted ? scan(root) : Object.assign(new Report(root || process.cwd()), { fingerprint: '' });
-  if (kind === 'dlx') {
-    addRemotePackages(report, plan.specs, `${tool} ${plan.specs.join(' ')}`);
-    if (!root || trusted) report.title = `bael: checked ${plan.specs.join(', ')} before ${tool} runs it`;
+  if (specs.length) {
+    addRemotePackages(report, specs, specLabel, eco);
+    if (!root || trusted) report.title = `bael: checked ${specs.join(', ')} before ${tool} ${kind === 'dlx' && !eco ? 'runs' : 'installs'} it`;
   }
   await checkOnline(report);
   state.applyIgnores(report);
@@ -240,8 +251,9 @@ async function guard(tool, args) {
   const canSandbox = sandbox.available();
   const sandboxRoot = root || process.cwd();
   const autoSandbox = process.env.BAEL_SANDBOX === 'always' && canSandbox && !trusted;
-  const approved = kind !== 'dlx' && root && state.isApproved(root, report.fingerprint);
   const blocking = report.findings.filter((f) => rank(f.severity) >= rank('high'));
+  // An approval covers the project's files, never a package named on the command line.
+  const approved = kind !== 'dlx' && root && state.isApproved(root, report.fingerprint) && !blocking.some((f) => f.file === specLabel);
 
   if (!blocking.length || approved) {
     const medium = report.findings.filter((f) => f.severity === 'medium').length;
@@ -259,26 +271,28 @@ async function guard(tool, args) {
   }
 
   const critical = report.max >= rank('critical');
-  const uncovered = blocking.filter((f) => !f.safeModeCovers);
-  const offerSafe = kind === 'install' && !uncovered.length;
+  // Turning off build scripts doesn't help when the package itself is bad: a wheel can still carry a .pth file that runs on every start.
+  const badPackage = (f) => Boolean(eco) && /^(osv-malware|not-on-registry)/.test(f.rule);
+  const uncovered = blocking.filter((f) => !f.safeModeCovers || badPackage(f));
+  const safe = kind !== 'install' ? null : eco ? eco.safe?.(tool, args, plan) : safeInvocation(tool, real, args, root);
+  const offerSafe = Boolean(safe) && !uncovered.length;
   const options = ['[b] abort (default)'];
   if (canSandbox) options.push('[s] run in sandbox');
-  if (offerSafe) options.push('[a] safe install: no lifecycle scripts');
+  if (offerSafe) options.push(`[a] safe install: ${eco?.id === 'python' ? 'prebuilt wheels only, no setup.py' : 'no lifecycle scripts'}`);
   options.push('[l] continue as is');
   if (root) options.push('[p] always trust this project');
   console.error(options.join('   '));
-  if (kind === 'install' && uncovered.length) {
-    console.error('Safe install unavailable: these findings still execute with scripts disabled:');
+  if (safe && uncovered.length) {
+    console.error('Safe install unavailable: it does not protect against these findings:');
     for (const f of uncovered) console.error(`  - ${f.file}: ${f.message}`);
   }
   if (kind === 'run') console.error(`Note: "${label}" runs this project's code directly.`);
-  if (kind === 'dlx') console.error(`Note: "${label}" downloads a package and runs it.`);
+  if (kind === 'dlx') console.error(`Note: "${label}" downloads a package and ${eco ? 'can run its code' : 'runs it'}.`);
 
   const choice = await ask('Choice: ');
   if (canSandbox && choice === 's') return run(real, args, { sandboxRoot });
   if (offerSafe && choice === 'a') {
-    const safe = safeInvocation(tool, real, args, root);
-    console.error(`bael: running ${tool} ${safe.args.join(' ')} (lifecycle scripts disabled)`);
+    console.error(`bael: running ${tool} ${safe.args.join(' ')} (install scripts disabled)`);
     return run(real, safe.args, { env: safe.env, sandboxRoot: autoSandbox ? sandboxRoot : null });
   }
   if (choice === 'l' || (root && choice === 'p')) {

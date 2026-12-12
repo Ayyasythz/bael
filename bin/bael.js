@@ -11,14 +11,18 @@ const { toSarif } = require('../src/sarif');
 const shim = require('../src/shim');
 const state = require('../src/state');
 
-const HELP = `bael: pre-install guard for npm, yarn, pnpm and bun
+const HELP = `bael: pre-install guard for package managers
+(JavaScript, Python, Rust, Go, Ruby, PHP, Java/Kotlin, .NET)
 
 Usage:
   bael scan [dir] [--json] [--all] [--offline] [--sarif <file>] [--fail-on <level>]
                                      scan a project (exit 2 = high/critical, 1 = medium;
                                      with --fail-on: 1 if anything at or above <level>)
-  bael setup [--no-node]             install the shims (npm, yarn, pnpm, bun, npx, pnpx, bunx, node)
-                                     and the git post-clone hook
+  bael setup [--no-node] [--no-rc] [--no-shell]
+                                     install the shims for npm, pip, cargo, go, ... and the git
+                                     post-clone hook, load them from your shell config and
+                                     start a protected shell; run again after installing
+                                     a new tool
   bael sandbox <cmd> [args...]       run any command in the macOS sandbox
   bael status                        show which package managers are intercepted
   bael trust [dir] [--remote]        mark a project as trusted (never scanned again);
@@ -30,7 +34,7 @@ Usage:
   bael uninstall                     remove the shims
 
 Skip once:  BAEL_SKIP=1 npm install
-No network: BAEL_OFFLINE=1 (skips the OSV and npm registry checks)
+No network: BAEL_OFFLINE=1 (skips the OSV and registry checks)
 Always sandbox untrusted projects: BAEL_SANDBOX=always`;
 
 const VALUE_FLAGS = new Set(['--sarif', '--fail-on', '--file']);
@@ -81,7 +85,7 @@ async function main() {
       await require('../src/guard').guard(rest[0], rest.slice(1));
       break;
     case 'setup':
-      shim.setup({ node: !flags['--no-node'] });
+      shim.setup({ node: !flags['--no-node'], rc: !flags['--no-rc'], shell: !flags['--no-shell'] });
       break;
     case 'sandbox':
       await require('../src/guard').sandboxCommand(rest);

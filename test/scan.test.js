@@ -110,6 +110,9 @@ test('sandbox profile hides home but keeps the project and caches', () => {
   assert.ok(!p.includes(`(subpath "${path.join(home, '.ssh')}")`));
   const writeLine = profile(home).split('\n').find((l) => l.startsWith('(allow file-write*'));
   assert.ok(!writeLine.includes(`(subpath "${home}")`), 'running from home must not make home writable');
+  const order = p.indexOf('(allow file-read* ') < p.indexOf(path.join(home, '.cargo/credentials.toml'));
+  assert.ok(order, 'the last matching rule wins, so credentials must be denied after the allow');
+  assert.ok(!writeLine.includes(path.join(home, '.cargo')) && !writeLine.includes(path.join(home, 'go')));
   const { env, removed } = scrubEnv({ PATH: '/bin', GITHUB_TOKEN: 'x', AWS_REGION: 'y', MY_API_KEY: 'z', BAEL_HOME: '/h' });
   assert.deepStrictEqual(Object.keys(env).sort(), ['BAEL_HOME', 'PATH']);
   assert.deepStrictEqual(removed.sort(), ['AWS_REGION', 'GITHUB_TOKEN', 'MY_API_KEY']);

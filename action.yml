@@ -1,5 +1,5 @@
 name: bael scan
-description: Scan a JavaScript project for planted malware and malicious dependencies before anything runs it.
+description: Scan a project for planted malware and malicious dependencies before anything runs it.
 author: Ayyasythz
 branding:
   icon: shield
@@ -16,7 +16,7 @@ inputs:
     description: Where to write the SARIF report, for github/codeql-action/upload-sarif. Empty to skip.
     default: bael.sarif
   offline:
-    description: Skip the OSV and npm registry checks.
+    description: Skip the OSV and registry checks.
     default: 'false'
 
 outputs:

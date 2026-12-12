@@ -73,3 +73,14 @@ test('SARIF output is valid enough for GitHub code scanning', () => {
   assert.deepStrictEqual(run.results[0].locations[0].physicalLocation, { artifactLocation: { uri: 'run.sh' }, region: { startLine: 3 } });
   assert.ok(run.tool.driver.rules.every((r) => Number(r.properties['security-severity']) > 0));
 });
+
+test('the shell config line is added once and removed cleanly', () => {
+  const { addToRc, removeFromRc } = require('../src/shim');
+  const rc = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bael-rc-')), '.zshrc');
+  fs.writeFileSync(rc, 'export A=1');
+  assert.equal(addToRc(rc), true);
+  assert.equal(addToRc(rc), false);
+  assert.match(fs.readFileSync(rc, 'utf8'), /^export A=1\n\n\[ -f .*env\.sh"\n$/);
+  assert.equal(removeFromRc(rc), true);
+  assert.equal(fs.readFileSync(rc, 'utf8').trim(), 'export A=1');
+});
